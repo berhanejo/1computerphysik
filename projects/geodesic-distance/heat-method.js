@@ -1,6 +1,6 @@
 "use strict";
 
-class HeatMethod {
+class SurfaceDistanceSolver {
 	/**
 	 * This class implements the {@link http://cs.cmu.edu/~kmcrane/Projects/HeatMethod/ heat method} to compute geodesic distance
 	 * on a surface mesh.
@@ -11,13 +11,19 @@ class HeatMethod {
 	 * @property {module:LinearAlgebra.SparseMatrix} A The laplace matrix of the input mesh.
 	 * @property {module:LinearAlgebra.SparseMatrix} F The mean curvature flow operator built on the input mesh.
 	 */
-	constructor(geometry) {
+	constructor(geometry, mode = SOLVER_MODE_TRIANGULATED) {
 		this.geometry = geometry;
-		this.vertexIndex = indexElements(geometry.mesh.vertices);
+		this.mode = mode;
 
-		// TODO: build laplace and flow matrices
-		this.A = SparseMatrix.identity(1, 1); // placeholder
-		this.F = SparseMatrix.identity(1, 1); // placeholder
+		// t ist die Zeitdauer, fuer die Waerme diffundieren darf.
+		// Die Standardwahl t ~ (mittlere Kantenlaenge)^2 stammt direkt aus der Heat Method.
+		let t = Math.pow(geometry.meanEdgeLength(), 2);
+		let M = geometry.massMatrix();
+
+		// A: diskreter Laplace-Beltrami-Operator
+		// F: Operator fuer den Waermefluss (M + tA)
+		this.A = geometry.laplaceMatrix();
+		this.F = M.plus(this.A.timesReal(t));
 	}
 
 	/**
@@ -29,9 +35,47 @@ class HeatMethod {
 	 * @returns {Object} A dictionary mapping each face of the input mesh to a {@link module:LinearAlgebra.Vector Vector}.
 	 */
 	computeVectorField(u) {
-		// TODO
+		if (this.mode === SOLVER_MODE_POLYGONAL) {
+			return this.computePolygonVectorField(u);
+		}
 
-		return {}; // placeholder
+		return this.computeTriangleVectorField(u);
+	}
+
+	computeTriangleVectorField(u) {
+		let X = {};
+
+		for (let face of this.geometry.mesh.faces) {
+			let grad = this.geometry.triangleGradient(face, u);
+			let norm = grad.norm();
+			X[face] = norm > 0 ? grad.negated().over(norm) : new Vector();
+		}
+
+		return X;
+	}
+
+	computePolygonVectorField(u) {
+		let X = {};
+
+		// Anders als im rein triangulierten Fall wird hier nicht jedes Dreieck separat normiert.
+		// Stattdessen arbeiten wir zuerst auf den Original-Polygonflaechen der OBJ-Datei:
+		// - Richtungsgradient pro Polygon bestimmen
+		// - Groesse des Gradienten polygonbewusst ueber die Energieformel auswerten
+		// - die resultierende Richtung an alle Teil-Dreiecke dieser Polygonflaeche vergeben
+		for (let polygon of this.geometry.polygonFaces) {
+			let grad = this.geometry.polygonGradient(polygon, u);
+			let norm = this.geometry.polygonGradientNorm(polygon, u);
+
+			// X = -grad(u) / |grad(u)|
+			// Der Betrag wird hier nur als Existenztest benutzt; gespeichert wird die normierte Richtung.
+			let field = norm > 0 && grad.norm() > 0 ? grad.negated().unit() : new Vector();
+
+			for (let face of polygon.triangleFaces) {
+				X[face] = field;
+			}
+		}
+
+		return X;
 	}
 
 	/**
@@ -43,9 +87,31 @@ class HeatMethod {
 	 * @returns {module:LinearAlgebra.DenseMatrix}
 	 */
 	computeDivergence(X) {
-		// TODO
+		// Aus dem normierten Vektorfeld X wird nun die integrierte Divergenz pro Vertex gebildet.
+		// Dieser Schritt laeuft weiterhin auf der triangulierten Halfedge-Struktur.
+		let div = DenseMatrix.zeros(this.geometry.mesh.vertices.length, 1);
 
-		return DenseMatrix.zeros(1, 1); // placeholder
+		for (let v of this.geometry.mesh.vertices) {
+			let sum = 0.0;
+			for (let h of v.adjacentHalfedges()) {
+				if (h.onBoundary) continue;
+
+				// e1 und e2 sind die beiden Kanten des Dreiecks, die am Vertex v anliegen.
+				let e1 = this.geometry.vector(h);
+				let e2 = this.geometry.vector(h.prev).negated();
+				let Xf = X[h.face];
+
+				// Cotan-Formel fuer die integrierte Divergenz auf triangulierten Flaechen.
+				sum += 0.5 * (
+					this.geometry.cotan(h) * e1.dot(Xf) +
+					this.geometry.cotan(h.prev) * e2.dot(Xf)
+				);
+			}
+
+			div.set(sum, v.index, 0);
+		}
+
+		return div;
 	}
 
 	/**
@@ -73,8 +139,17 @@ class HeatMethod {
 	 * @returns {module:LinearAlgebra.DenseMatrix}
 	 */
 	compute(delta) {
-		// TODO
-		let phi = DenseMatrix.zeros(delta.nRows(), 1); // placeholder
+		// Schritt I: kurze Waermediffusion loesen
+		let u = this.F.chol().solvePositiveDefinite(delta);
+
+		// Schritt II: normiertes Richtungsfeld aus dem Waermegradienten erzeugen
+		let X = this.computeVectorField(u);
+
+		// Schritt III: Divergenz dieses Feldes berechnen
+		let div = this.computeDivergence(X);
+
+		// Schritt IV: Poisson-Gleichung loesen, um die Distanzfunktion phi zu erhalten
+		let phi = this.A.chol().solvePositiveDefinite(div.negated());
 
 		// since φ is unique up to an additive constant, it should
 		// be shifted such that the smallest distance is zero
