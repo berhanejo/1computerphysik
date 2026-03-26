@@ -91,6 +91,7 @@ function updatePath(phi) {
 	}
 
 	let pathVertices = tracePath(startVertex, endVertex, phi);
+	if (pathVertices.length < 2) return;
 	let pathPositions = [];
 	for (let vertex of pathVertices) {
 		let p = surfaceGeometry.positions[vertex];
@@ -114,7 +115,7 @@ function tracePath(source, target, phi) {
 		let bestNeighbor = undefined;
 		let bestValue = phi.get(current.index, 0);
 
-		for (let neighbor of current.adjacentVertices()) {
+		for (let neighbor of pathNeighbors(current)) {
 			let value = phi.get(neighbor.index, 0);
 
 			// tolerance verhindert, dass numerisches Rauschen zu instabilem Hin-und-Her fuehrt.
@@ -130,7 +131,50 @@ function tracePath(source, target, phi) {
 		current = bestNeighbor;
 	}
 
-	if (path[path.length - 1] !== source) path.push(source);
+	// Den Startpunkt nur dann anhaengen, wenn er wirklich ueber gueltige Surface-Nachbarschaften erreicht wurde.
+	// Sonst wuerde am Ende eine gerade 3D-Luftlinie zum Start entstehen.
+	if (path[path.length - 1] === source) {
+		path.reverse();
+		return path;
+	}
+
 	path.reverse();
 	return path;
+}
+
+function pathNeighbors(vertex) {
+	// Im Polygon-Modus duerfen keine internen Hilfsdiagonalen der Fan-Triangulierung benutzt werden,
+	// da diese bei nicht-planaren Polygonflaechen sichtbar "durch die Luft" gehen koennen.
+	// Deshalb folgen wir dort nur den originalen Polygonrandkanten.
+	if (currentSolverMode === SOLVER_MODE_TRIANGULATED) {
+		return vertex.adjacentVertices();
+	}
+
+	return polygonBoundaryNeighbors(vertex);
+}
+
+function polygonBoundaryNeighbors(vertex) {
+	let neighbors = [];
+	let seen = new Set();
+
+	for (let polygon of surfaceGeometry.polygonFaces) {
+		let vertices = polygon.vertices;
+		let index = vertices.indexOf(vertex);
+		if (index < 0) continue;
+
+		let previous = vertices[(index + vertices.length - 1) % vertices.length];
+		let next = vertices[(index + 1) % vertices.length];
+
+		if (!seen.has(previous.index)) {
+			seen.add(previous.index);
+			neighbors.push(previous);
+		}
+
+		if (!seen.has(next.index)) {
+			seen.add(next.index);
+			neighbors.push(next);
+		}
+	}
+
+	return neighbors;
 }

@@ -15,15 +15,27 @@ class SurfaceDistanceSolver {
 		this.geometry = geometry;
 		this.mode = mode;
 
+		this.buildOperators();
+	}
+
+	buildOperators() {
 		// t ist die Zeitdauer, fuer die Waerme diffundieren darf.
 		// Die Standardwahl t ~ (mittlere Kantenlaenge)^2 stammt direkt aus der Heat Method.
-		let t = Math.pow(geometry.meanEdgeLength(), 2);
-		let M = geometry.massMatrix();
+		let t = Math.pow(this.geometry.meanEdgeLength(), 2);
 
-		// A: diskreter Laplace-Beltrami-Operator
-		// F: Operator fuer den Waermefluss (M + tA)
-		this.A = geometry.laplaceMatrix();
-		this.F = M.plus(this.A.timesReal(t));
+		if (this.mode === SOLVER_MODE_POLYGONAL_PAPER) {
+			// Paper-Modus:
+			// F = M0 + tL und L = d^T M1 d werden direkt aus den Polygonoperatoren aufgebaut.
+			let paper = this.geometry.paperOperatorsData();
+			this.A = paper.L;
+			this.M = paper.M0;
+			this.F = this.M.plus(this.A.timesReal(t));
+			return;
+		}
+
+		this.M = this.geometry.massMatrix();
+		this.A = this.geometry.laplaceMatrix();
+		this.F = this.M.plus(this.A.timesReal(t));
 	}
 
 	/**
@@ -35,6 +47,10 @@ class SurfaceDistanceSolver {
 	 * @returns {Object} A dictionary mapping each face of the input mesh to a {@link module:LinearAlgebra.Vector Vector}.
 	 */
 	computeVectorField(u) {
+		if (this.mode === SOLVER_MODE_POLYGONAL_PAPER) {
+			return undefined;
+		}
+
 		if (this.mode === SOLVER_MODE_POLYGONAL) {
 			return this.computePolygonVectorField(u);
 		}
@@ -52,6 +68,26 @@ class SurfaceDistanceSolver {
 		}
 
 		return X;
+	}
+
+	computePaperDivergence(u) {
+		// Schritt II/III im Polygon-Paper-Modus:
+		// alpha wird pro Polygonflaeche auf Rand-Halfedges normiert,
+		// danach liefert d^T M1 alpha die integrierte Divergenz auf den Vertices.
+		let paper = this.geometry.paperOperatorsData();
+		let alpha = DenseMatrix.zeros(paper.d.nRows(), 1);
+
+		for (let polygon of this.geometry.polygonFaces) {
+			let local = polygon.paper;
+			if (!local) continue;
+
+			let alphaLocal = this.geometry.paperNormalizedOneForm(polygon, u);
+			for (let i = 0; i < local.size; i++) {
+				alpha.set(alphaLocal.get(i, 0), local.offset + i, 0);
+			}
+		}
+
+		return paper.d.transpose().timesDense(paper.M1.timesDense(alpha));
 	}
 
 	computePolygonVectorField(u) {
@@ -141,6 +177,13 @@ class SurfaceDistanceSolver {
 	compute(delta) {
 		// Schritt I: kurze Waermediffusion loesen
 		let u = this.F.chol().solvePositiveDefinite(delta);
+
+		if (this.mode === SOLVER_MODE_POLYGONAL_PAPER) {
+			let div = this.computePaperDivergence(u);
+			let phi = this.A.chol().solvePositiveDefinite(div.negated());
+			this.subtractMinimumDistance(phi);
+			return phi;
+		}
 
 		// Schritt II: normiertes Richtungsfeld aus dem Waermegradienten erzeugen
 		let X = this.computeVectorField(u);

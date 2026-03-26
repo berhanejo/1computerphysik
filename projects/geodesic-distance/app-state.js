@@ -30,6 +30,9 @@ const SOLVER_MODE_TRIANGULATED = "triangulated";
 // Solver-Modus: polygonbewusste Gradient-Normalisierung auf Originalflaechen.
 const SOLVER_MODE_POLYGONAL = "polygonal";
 
+// Solver-Modus: Polygon-Laplacian und 1-Formen gemaess Alexa/Wardetzky + Heat Method.
+const SOLVER_MODE_POLYGONAL_PAPER = "polygonal-paper";
+
 /*
 	Diese Variablen verknüpfen JavaScript direkt mit Elementen aus index.html.
 	Dadurch kann die App Texte austauschen, Buttons reagieren lassen

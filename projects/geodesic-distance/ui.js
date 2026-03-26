@@ -27,9 +27,7 @@ function addEventListeners() {
 	});
 
 	modeButton.addEventListener("click", function() {
-		currentSolverMode = currentSolverMode === SOLVER_MODE_TRIANGULATED ?
-			SOLVER_MODE_POLYGONAL :
-			SOLVER_MODE_TRIANGULATED;
+		currentSolverMode = nextSolverMode(currentSolverMode);
 
 		updateSolverModeUI();
 
@@ -92,13 +90,26 @@ function loadMeshFromText(text, meshName) {
 function updateSolverModeUI() {
 	if (!modeElement || !modeButton) return;
 
-	if (currentSolverMode === SOLVER_MODE_POLYGONAL) {
-		modeElement.textContent = "Polygonbewusst";
-		modeButton.textContent = "Trianguliert";
-	} else {
+	if (currentSolverMode === SOLVER_MODE_TRIANGULATED) {
 		modeElement.textContent = "Trianguliert";
-		modeButton.textContent = "Polygon-Modus";
+		modeButton.textContent = "Polygon-Norm";
+		return;
 	}
+
+	if (currentSolverMode === SOLVER_MODE_POLYGONAL) {
+		modeElement.textContent = "Polygon-Norm";
+		modeButton.textContent = "Polygon-Paper";
+		return;
+	}
+
+	modeElement.textContent = "Polygon-Paper";
+	modeButton.textContent = "Trianguliert";
+}
+
+function nextSolverMode(mode) {
+	if (mode === SOLVER_MODE_TRIANGULATED) return SOLVER_MODE_POLYGONAL;
+	if (mode === SOLVER_MODE_POLYGONAL) return SOLVER_MODE_POLYGONAL_PAPER;
+	return SOLVER_MODE_TRIANGULATED;
 }
 
 function clearRenderedMesh() {

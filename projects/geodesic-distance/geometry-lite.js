@@ -20,6 +20,8 @@ class SurfaceGeometryLite {
 		this.polygonFaces = [];
 		this.facePolygon = new Map();
 		this.buildPolygonData(polygonSoup);
+		this.paperLambda = 2.0;
+		this.paperOperators = this.buildPaperOperators(this.paperLambda);
 	}
 
 	buildPolygonData(polygonSoup) {
@@ -54,6 +56,153 @@ class SurfaceGeometryLite {
 			polygon.triangleFaces.push(face);
 			this.facePolygon.set(face, polygon);
 		}
+	}
+
+	buildPaperOperators(lambda = 2.0) {
+		// Dieser Operatorblock entspricht der algebraischen Struktur aus Alexa/Wardetzky:
+		// - d: Coboundary auf den orientierten Polygon-Halfedges
+		// - M1: inneres Produkt auf 1-Formen, blockweise pro Polygonflaeche
+		// - M0: diagonales inneres Produkt auf 0-Formen
+		// - L = d^T M1 d: schwacher polygonaler Laplace-Operator
+		let vertexCount = this.mesh.vertices.length;
+		let totalHalfedges = 0;
+		for (let polygon of this.polygonFaces) {
+			totalHalfedges += polygon.vertices.length;
+		}
+
+		let dTriplet = new Triplet(totalHalfedges, vertexCount);
+		let m1Triplet = new Triplet(totalHalfedges, totalHalfedges);
+		let m0Triplet = new Triplet(vertexCount, vertexCount);
+		let vertexMass = new Array(vertexCount).fill(0.0);
+		let halfedgeOffset = 0;
+
+		for (let polygon of this.polygonFaces) {
+			let local = this.buildPaperPolygonData(polygon, halfedgeOffset, lambda);
+			polygon.paper = local;
+
+			for (let row = 0; row < local.size; row++) {
+				let edge = local.edges[row];
+				dTriplet.addEntry(-1, halfedgeOffset + row, edge.from.index);
+				dTriplet.addEntry(1, halfedgeOffset + row, edge.to.index);
+
+				for (let col = 0; col < local.size; col++) {
+					let value = local.Mf[row][col];
+					if (Math.abs(value) > 1e-12) {
+						m1Triplet.addEntry(value, halfedgeOffset + row, halfedgeOffset + col);
+					}
+				}
+			}
+
+			let share = local.area / local.size;
+			for (let vertex of polygon.vertices) {
+				vertexMass[vertex.index] += share;
+			}
+
+			halfedgeOffset += local.size;
+		}
+
+		for (let i = 0; i < vertexCount; i++) {
+			m0Triplet.addEntry(Math.max(vertexMass[i], 1e-8), i, i);
+		}
+
+		let d = SparseMatrix.fromTriplet(dTriplet);
+		let M1 = SparseMatrix.fromTriplet(m1Triplet);
+		let M0 = SparseMatrix.fromTriplet(m0Triplet);
+		let L = d.transpose().timesSparse(M1).timesSparse(d);
+
+		// Numerische Regularisierung analog zum triangulierten Modus.
+		let regularization = new Triplet(vertexCount, vertexCount);
+		for (let i = 0; i < vertexCount; i++) {
+			regularization.addEntry(1e-8, i, i);
+		}
+		L.incrementBy(SparseMatrix.fromTriplet(regularization));
+
+		return {
+			d: d,
+			M1: M1,
+			M0: M0,
+			L: L
+		};
+	}
+
+	buildPaperPolygonData(polygon, halfedgeOffset, lambda) {
+		// Lokale Konstruktion pro Polygonflaeche nach Abschnitt 3/4 des Papers:
+		// 1. zentrierte Polygonkoordinaten
+		// 2. E und B aufbauen
+		// 3. Vektorarea und maximale Projektion bestimmen
+		// 4. Projektor auf den Kern von Ebar^T berechnen
+		// 5. Mf = M~f + lambda * P_null zusammensetzen
+		let vertices = polygon.vertices;
+		let size = vertices.length;
+		let center = new Vector();
+		for (let vertex of vertices) {
+			center.incrementBy(this.positions[vertex]);
+		}
+		center.divideBy(size);
+
+		let x = [];
+		for (let vertex of vertices) {
+			x.push(this.positions[vertex].minus(center));
+		}
+
+		let edges = [];
+		let E = createMatrix(size, 3);
+		let B = createMatrix(size, 3);
+		for (let i = 0; i < size; i++) {
+			let from = vertices[i];
+			let to = vertices[(i + 1) % size];
+			let xi = x[i];
+			let xj = x[(i + 1) % size];
+			let edge = xj.minus(xi);
+			let midpoint = xi.plus(xj).times(0.5);
+
+			edges.push({ from: from, to: to });
+			setMatrixRow(E, i, edge);
+			setMatrixRow(B, i, midpoint);
+		}
+
+		let A = multiplyTransposeTimes(E, B);
+		let areaVector = new Vector(-A[1][2], A[0][2], -A[0][1]);
+		let area = areaVector.norm();
+
+		if (!(area > 0)) {
+			let Mf = identityMatrix(size);
+			return {
+				offset: halfedgeOffset,
+				size: size,
+				edges: edges,
+				area: 1e-8,
+				Mf: Mf,
+				localL: buildWeakLocalLaplacian(Mf)
+			};
+		}
+
+		let normal = areaVector.unit();
+		let tangent = buildTangentBasis(normal);
+
+		let xBar = x.map(position => position.minus(normal.times(position.dot(normal))));
+		let Ebar2 = createMatrix(size, 2);
+		for (let i = 0; i < size; i++) {
+			let edge = xBar[(i + 1) % size].minus(xBar[i]);
+			Ebar2[i][0] = edge.dot(tangent.t1);
+			Ebar2[i][1] = edge.dot(tangent.t2);
+		}
+
+		let gram = multiplyTransposeTimes(Ebar2, Ebar2);
+		let gramInverse = invert2x2(gram);
+		let projector = buildKernelProjector(Ebar2, gramInverse);
+
+		let Mtilde = outerScaled(B, 1 / area);
+		let Mf = addMatrices(Mtilde, scaleMatrix(projector, lambda));
+
+		return {
+			offset: halfedgeOffset,
+			size: size,
+			edges: edges,
+			area: area,
+			Mf: Mf,
+			localL: buildWeakLocalLaplacian(Mf)
+		};
 	}
 
 	vector(h) {
@@ -175,6 +324,43 @@ class SurfaceGeometryLite {
 		return Math.sqrt(energy / totalArea);
 	}
 
+	paperOperatorsData() {
+		return this.paperOperators;
+	}
+
+	paperGradientNorm(polygon, u) {
+		// Exakte Heat-Method-Norm fuer Polygonflaechen:
+		// |grad u|_f = sqrt( u_f^T L_f u_f / A_f )
+		let local = polygon.paper;
+		if (!local || !(local.area > 0)) return 0.0;
+
+		let values = DenseMatrix.zeros(local.size, 1);
+		for (let i = 0; i < local.size; i++) {
+			values.set(u.get(polygon.vertices[i].index, 0), i, 0);
+		}
+
+		let energy = quadraticForm(local.localL, values);
+		return Math.sqrt(Math.max(energy, 0.0) / local.area);
+	}
+
+	paperNormalizedOneForm(polygon, u) {
+		// alpha = du / |grad u|_f auf den orientierten Rand-Halfedges der Polygonflaeche
+		let local = polygon.paper;
+		let alpha = DenseMatrix.zeros(local.size, 1);
+		if (!local) return alpha;
+
+		let norm = this.paperGradientNorm(polygon, u);
+		if (!(norm > 0)) return alpha;
+
+		for (let i = 0; i < local.size; i++) {
+			let from = local.edges[i].from.index;
+			let to = local.edges[i].to.index;
+			alpha.set((u.get(to, 0) - u.get(from, 0)) / norm, i, 0);
+		}
+
+		return alpha;
+	}
+
 	vertexNormalEquallyWeighted(v) {
 		// Mittelt die angrenzenden Face-Normalen. Das ist fuer Visualisierung meist ausreichend
 		// und erzeugt eine weich schattierte Oberflaeche.
@@ -245,6 +431,170 @@ class SurfaceGeometryLite {
 		}
 		return SparseMatrix.fromTriplet(T);
 	}
+}
+
+function createMatrix(rows, cols) {
+	let matrix = new Array(rows);
+	for (let i = 0; i < rows; i++) {
+		matrix[i] = new Array(cols).fill(0.0);
+	}
+	return matrix;
+}
+
+function identityMatrix(size) {
+	let matrix = createMatrix(size, size);
+	for (let i = 0; i < size; i++) matrix[i][i] = 1.0;
+	return matrix;
+}
+
+function setMatrixRow(matrix, row, vector) {
+	matrix[row][0] = vector.x;
+	matrix[row][1] = vector.y;
+	matrix[row][2] = vector.z;
+}
+
+function multiplyTransposeTimes(A, B) {
+	let rows = A.length;
+	let cols = A[0].length;
+	let resultCols = B[0].length;
+	let result = createMatrix(cols, resultCols);
+
+	for (let i = 0; i < cols; i++) {
+		for (let j = 0; j < resultCols; j++) {
+			let sum = 0.0;
+			for (let r = 0; r < rows; r++) {
+				sum += A[r][i] * B[r][j];
+			}
+			result[i][j] = sum;
+		}
+	}
+
+	return result;
+}
+
+function outerScaled(A, scale) {
+	let rows = A.length;
+	let result = createMatrix(rows, rows);
+
+	for (let i = 0; i < rows; i++) {
+		for (let j = 0; j < rows; j++) {
+			let sum = 0.0;
+			for (let k = 0; k < A[0].length; k++) {
+				sum += A[i][k] * A[j][k];
+			}
+			result[i][j] = scale * sum;
+		}
+	}
+
+	return result;
+}
+
+function addMatrices(A, B) {
+	let result = createMatrix(A.length, A[0].length);
+	for (let i = 0; i < A.length; i++) {
+		for (let j = 0; j < A[0].length; j++) {
+			result[i][j] = A[i][j] + B[i][j];
+		}
+	}
+	return result;
+}
+
+function scaleMatrix(A, scale) {
+	let result = createMatrix(A.length, A[0].length);
+	for (let i = 0; i < A.length; i++) {
+		for (let j = 0; j < A[0].length; j++) {
+			result[i][j] = scale * A[i][j];
+		}
+	}
+	return result;
+}
+
+function invert2x2(A) {
+	let det = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+	if (Math.abs(det) < 1e-12) {
+		return [[1.0, 0.0], [0.0, 1.0]];
+	}
+
+	let invDet = 1.0 / det;
+	return [
+		[invDet * A[1][1], -invDet * A[0][1]],
+		[-invDet * A[1][0], invDet * A[0][0]]
+	];
+}
+
+function buildKernelProjector(E2, gramInverse) {
+	let rows = E2.length;
+	let projector = identityMatrix(rows);
+
+	for (let i = 0; i < rows; i++) {
+		for (let j = 0; j < rows; j++) {
+			let value = 0.0;
+			for (let a = 0; a < 2; a++) {
+				for (let b = 0; b < 2; b++) {
+					value += E2[i][a] * gramInverse[a][b] * E2[j][b];
+				}
+			}
+			projector[i][j] -= value;
+		}
+	}
+
+	return projector;
+}
+
+function buildWeakLocalLaplacian(Mf) {
+	let size = Mf.length;
+	let d = createMatrix(size, size);
+	for (let i = 0; i < size; i++) {
+		d[i][i] = -1.0;
+		d[i][(i + 1) % size] = 1.0;
+	}
+
+	let md = createMatrix(size, size);
+	for (let i = 0; i < size; i++) {
+		for (let j = 0; j < size; j++) {
+			let sum = 0.0;
+			for (let k = 0; k < size; k++) {
+				sum += Mf[i][k] * d[k][j];
+			}
+			md[i][j] = sum;
+		}
+	}
+
+	let result = createMatrix(size, size);
+	for (let i = 0; i < size; i++) {
+		for (let j = 0; j < size; j++) {
+			let sum = 0.0;
+			for (let k = 0; k < size; k++) {
+				sum += d[k][i] * md[k][j];
+			}
+			result[i][j] = sum;
+		}
+	}
+
+	return result;
+}
+
+function quadraticForm(A, x) {
+	let size = A.length;
+	let sum = 0.0;
+	for (let i = 0; i < size; i++) {
+		for (let j = 0; j < size; j++) {
+			sum += x.get(i, 0) * A[i][j] * x.get(j, 0);
+		}
+	}
+	return sum;
+}
+
+function buildTangentBasis(normal) {
+	let helper = Math.abs(normal.x) < 0.9 ? new Vector(1, 0, 0) : new Vector(0, 1, 0);
+	let t1 = normal.cross(helper);
+	if (t1.norm() === 0) {
+		helper = new Vector(0, 0, 1);
+		t1 = normal.cross(helper);
+	}
+	t1.normalize();
+	let t2 = normal.cross(t1).unit();
+	return { t1: t1, t2: t2 };
 }
 
 function normalize(positions, vertices, rescale = true) {
